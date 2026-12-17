@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pancreas AI - registro</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:900px;margin:0 auto;padding:12px;background:#fafafa;color:#222}
+  .top{display:flex;align-items:baseline;gap:12px}
+  #now{font-size:56px;font-weight:700}
+  #arrow{font-size:40px}
+  .warn{background:#ffe5e5;border:1px solid #d33;padding:8px;border-radius:6px;margin:8px 0;display:none}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin:12px 0}
+  .stats div{background:#fff;border:1px solid #ddd;border-radius:6px;padding:8px;text-align:center}
+  .stats b{display:block;font-size:20px}
+  .card{background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;margin:10px 0}
+  .card h3{margin:0 0 6px;font-size:16px}
+  input,select,textarea,button{font-size:16px;padding:6px;margin:2px 4px 2px 0}
+  input[type=number]{width:80px} input[type=time]{width:110px}
+  textarea{width:100%;box-sizing:border-box}
+  .note{font-size:13px;color:#666;margin-top:16px}
+  #res{margin:8px 0;white-space:pre-wrap}
+  table{border-collapse:collapse;width:100%;font-size:13px} td,th{border:1px solid #ddd;padding:4px;text-align:center}
+  .tblwrap{overflow-x:auto}
+</style>
+</head>
+<body>
+<div class="top"><div id="now">--</div><div id="arrow"></div><div id="age"></div></div>
+<div id="lowwarn" class="warn">Glicemia bassa. Segui il piano ipoglicemia del tuo medico.</div>
+<div class="stats" id="stats"></div>
+<select id="hours"><option value="6">6 h</option><option value="12">12 h</option><option value="24" selected>24 h</option><option value="72">72 h</option></select>
+<button onclick="sync()">Sync sensore</button>
+<canvas id="chart" height="230"></canvas>
+
+<div class="card"><h3>🍽 Pasto</h3>
+<textarea id="meal" rows="2" placeholder="es. 45g porridge, 2 cucchiai yogurt, 25g granola"></textarea>
+<input id="mealc" type="number" placeholder="carbo g (opz.)"> ora <input id="mealat" type="time">
+<button id="mic">🎤</button><button onclick="sendMeal()">Salva pasto</button></div>
+
+<div class="card"><h3>💉 Insulina rapida</h3>
+<input id="bu" type="number" step="1" placeholder="unità"> minuti prima del pasto <input id="bm" type="number" placeholder="min">
+ora <input id="bat" type="time"> <button onclick="ev('bolus','bu','bm','bat')">Salva</button></div>
+
+<div class="card"><h3>🧃 Carbo di salvataggio (ipo / basso)</h3>
+<input id="ru" type="number" placeholder="grammi"> ora <input id="rat" type="time">
+<button onclick="ev('rescue','ru',null,'rat')">Salva</button></div>
+
+<div class="card"><h3>🚶 Attività</h3>
+<input id="au" type="number" placeholder="minuti"> <select id="an"><option>camminata</option><option>bus/in piedi</option><option>sport</option><option>altro</option></select>
+ora <input id="aat" type="time"> <button onclick="ev('activity','au',null,'aat',document.getElementById('an').value)">Salva</button></div>
+
+<div id="res"></div>
+
+<div class="card"><h3>📊 Pasti: cosa è successo</h3>
+<div id="summary"></div><div class="tblwrap"><table id="rep"></table></div>
+<div style="font-size:12px;color:#666">g/U = grammi di carbo per unità, osservato. "Puliti" = senza salvataggi e senza basso (&lt;70). Sono dati, non consigli di dose.</div></div>
+
+<div class="note">Prototipo di studio. Non consiglia insulina. Decisioni su dosi: col tuo diabetologo.</div>
+
+<script>
+let chart;
+const $=id=>document.getElementById(id);
+const hm=ts=>new Date(ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+async function load(){
+  const r=await (await fetch('/api/glucose?hours='+$('hours').value)).json();
+  const c=r.current;
+  if(c){ $('now').textContent=c.mgdl; $('arrow').textContent=c.arrow; $('age').textContent=c.age_min+' min fa';
+    $('lowwarn').style.display=c.mgdl<r.low?'block':'none'; }
+  const s=r.stats;
+  $('stats').innerHTML=s?`<div><b>${s.tir}%</b>in range</div><div><b>${s.below}%</b>sotto ${r.low}</div><div><b>${s.above}%</b>sopra ${r.high}</div><div><b>${s.mean}</b>media</div><div><b>${s.gmi}%</b>GMI</div><div><b>${s.cv}%</b>variab. (CV)</div>`:'';
+  const pts=r.glucose.map(g=>({x:g.ts*1000,y:g.mgdl}));
+  const mk=(label,color,style,y,items,txt)=>({label,type:'scatter',backgroundColor:color,pointStyle:style,pointRadius:7,
+      data:items.map(i=>({x:i.ts*1000,y,t:txt(i)}))});
+  const data={datasets:[
+    {label:'mg/dl',data:pts,borderColor:'#1565c0',pointRadius:0,borderWidth:2,tension:.2},
+    mk('pasti','#e65100','triangle',80,r.meals,m=>m.text+' ('+m.carbs_low+'-'+m.carbs_high+' g)'),
+    mk('insulina','#0d47a1','rect',60,r.events.filter(e=>e.kind==='bolus'),e=>e.value+' U'),
+    mk('salvataggio','#2e7d32','circle',60,r.events.filter(e=>e.kind==='rescue'),e=>e.value+' g carbo'),
+    mk('attività','#6a1b9a','rectRot',60,r.events.filter(e=>e.kind==='activity'),e=>e.value+' min '+(e.note||''))]};
+  const opt={animation:false,scales:{x:{type:'linear',ticks:{callback:v=>new Date(v).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}},y:{min:40,max:300}},
+    plugins:{tooltip:{callbacks:{label:i=>i.raw.t?i.dataset.label+': '+i.raw.t:i.parsed.y+' mg/dl'}}}};
+  if(chart) chart.destroy();
+  chart=new Chart($('chart'),{type:'line',data,options:opt});
+  report();
+}
+async function report(){
+  const r=await (await fetch('/api/meal_report?days=14')).json();
+  const sm=r.summary;
+  $('summary').innerHTML=Object.entries(sm).map(([k,v])=>`<b>${k}</b>: ${v.n_puliti} puliti`+(v.mediana_g_per_u?`, mediana ${v.mediana_g_per_u} g/U`:'')).join(' · ');
+  const f=x=>x==null?'-':x;
+  $('rep').innerHTML='<tr><th>ora</th><th>pasto</th><th>carbo</th><th>U</th><th>min prima</th><th>g/U</th><th>prima</th><th>picco</th><th>dopo 4h</th><th>min</th><th>salv. g</th><th>attiv. min</th><th>stato</th></tr>'+
+   r.meals.slice().reverse().map(m=>`<tr><td>${hm(m.ts)}</td><td>${m.text.slice(0,24)}</td><td>${m.carbs}</td><td>${f(m.units)}</td><td>${f(m.min_before)}</td><td>${f(m.g_per_u)}${m.g_per_u_with_rescue&&m.rescue_g?' ('+m.g_per_u_with_rescue+')':''}</td><td>${f(m.pre)}</td><td>${f(m.peak)}${m.peak_min!=null?' @'+m.peak_min+'m':''}</td><td>${f(m.at4h)}</td><td>${f(m.min)}</td><td>${f(m.rescue_g)}</td><td>${f(m.activity_min)}</td><td>${m.status}</td></tr>`).join('');
+}
+async function post(url,body){ const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); return [r,await r.json()]; }
+async function sync(){ const r=await (await fetch('/api/sync',{method:'POST'})).json();
+  $('res').textContent=r.error?('Errore sync: '+r.error):('Nuove letture: '+r.new); load(); }
+async function ev(kind,vid,xid,tid,note){
+  const value=$(vid).value; if(!value) return;
+  const body={kind,value,note}; if(xid&&$(xid).value) body.extra=$(xid).value; if($(tid).value) body.at=$(tid).value;
+  const [r,j]=await post('/api/event',body);
+  $('res').textContent=r.ok?'Salvato.':('Errore: '+j.error);
+  if(r.ok){[vid,xid,tid].forEach(i=>i&&($(i).value='')); load();}
+}
+async function sendMeal(){
+  const text=$('meal').value.trim(); if(!text) return;
+  const body={text}; if($('mealat').value) body.at=$('mealat').value;
+  if($('mealc').value){ body.carbs_low=body.carbs_high=parseFloat($('mealc').value); }
+  const [r,j]=await post('/api/meal',body);
+  if(!r.ok){ $('res').textContent='Errore: '+j.error+'\nScrivi i carbo (g) nel campo e riprova.'; return; }
+  let t=`Carbo: ${j.carbs_low}-${j.carbs_high} g (${j.source})`;
+  if(j.questions&&j.questions.length) t+='\nDomande: '+j.questions.join(' / ');
+  $('res').textContent=t; ['meal','mealc','mealat'].forEach(i=>$(i).value=''); load();
+}
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+if(SR){ const rec=new SR(); rec.lang='it-IT'; rec.onresult=e=>{$('meal').value=e.results[0][0].transcript}; $('mic').onclick=()=>rec.start(); } else { $('mic').style.display='none'; }
+$('hours').onchange=load; load(); setInterval(load,60000);
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: glucose-diary
+    runtime: docker
+    plan: free
+    envVars:
+      - key: REQUIRE_AUTH
+        value: "1"
+      - key: APP_PASSWORD
+        sync: false
+      - key: API_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
