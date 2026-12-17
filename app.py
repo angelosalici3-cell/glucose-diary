@@ -411,6 +411,24 @@ def ns_entries():
     return jsonify(saved=len(rows))
 
 
+@app.get("/api/v1/entries")
+@app.get("/api/v1/entries.json")
+def ns_entries_get():
+    """Ultime letture in formato Nightscout (alcuni caricatori controllano l'ultima gia' salvata)."""
+    n = max(1, min(int(request.args.get("count", 10)), 1000))
+    with db() as con:
+        rows = [dict(r) for r in con.execute("SELECT ts, mgdl FROM glucose ORDER BY ts DESC LIMIT ?", (n,))]
+    return jsonify([{"_id": str(r["ts"]), "type": "sgv", "sgv": round(r["mgdl"]), "date": r["ts"] * 1000,
+                     "dateString": datetime.utcfromtimestamp(r["ts"]).strftime("%Y-%m-%dT%H:%M:%S.000Z")}
+                    for r in rows])
+
+
+@app.get("/api/v1/treatments")
+@app.get("/api/v1/treatments.json")
+def ns_treatments_get():
+    return jsonify([])
+
+
 @app.get("/api/v1/status.json")
 def ns_status():
     return jsonify(status="ok", name="pancreas-ai")
