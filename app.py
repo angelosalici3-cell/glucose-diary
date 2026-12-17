@@ -10,8 +10,9 @@ import os
 import random
 import re
 import sqlite3
+import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import requests
 from flask import Flask, Response, jsonify, request, send_from_directory
@@ -40,6 +41,8 @@ def _eq(a, b):
 
 @app.before_request
 def check_auth():
+    if request.path == "/healthz":
+        return None
     if request.path.startswith("/api/v1/"):  # upload sensore: serve api-secret (o sua SHA1)
         h = request.headers.get("api-secret", "")
         if API_SECRET and (_eq(h, API_SECRET) or _eq(h.lower(), hashlib.sha1(API_SECRET.encode()).hexdigest())):
@@ -192,6 +195,135 @@ def arrow(slope):
     return "↓↓"
 
 
+# --- Ponte LibreLinkUp (interfaccia NON ufficiale di Abbott: puo' cambiare senza preavviso) ---
+LLU_EMAIL = os.environ.get("LLU_EMAIL", "")
+LLU_PASSWORD = os.environ.get("LLU_PASSWORD", "")
+LLU_REGION = os.environ.get("LLU_REGION", "eu").lower()
+LLU_VERSION = os.environ.get("LLU_VERSION", "4.16.0")
+LLU_PATIENT = os.environ.get("LLU_PATIENT_ID", "")
+LLU_EVERY = int(os.environ.get("LLU_EVERY", "120"))  # secondi tra due letture
+_llu = {"token": None, "account": None, "base": None, "last_try": 0.0, "last_ok": None,
+        "last_error": None, "last_new": 0}
+_llu_lock = threading.Lock()
+
+
+def _llu_headers(auth=True):
+    h = {"accept-encoding": "gzip", "cache-control": "no-cache", "connection": "Keep-Alive",
+         "content-type": "application/json", "product": "llu.android", "version": LLU_VERSION}
+    if auth and _llu["token"]:
+        h["Authorization"] = "Bearer " + _llu["token"]
+        if _llu["account"]:
+            h["Account-Id"] = _llu["account"]
+    return h
+
+
+def _llu_login():
+    base = _llu["base"] or f"https://api-{LLU_REGION}.libreview.io"
+    for _ in range(3):  # il login puo' rimandare a un'altra regione
+        r = requests.post(base + "/llu/auth/login", json={"email": LLU_EMAIL, "password": LLU_PASSWORD},
+                          headers=_llu_headers(auth=False), timeout=20)
+        r.raise_for_status()
+        d = (r.json() or {}).get("data") or {}
+        if d.get("redirect"):
+            base = f"https://api-{str(d['region']).lower()}.libreview.io"
+            continue
+        step = (d.get("step") or {}).get("type")
+        if step in ("tou", "pp", "verifyEmail"):
+            raise RuntimeError(f"LibreLinkUp chiede un passaggio ({step}): apri l'app LibreLinkUp, accetta i termini e riprova")
+        if not d.get("authTicket"):
+            raise RuntimeError("Login LibreLinkUp rifiutato: controlla email e password")
+        _llu.update(token=d["authTicket"]["token"], base=base,
+                    account=hashlib.sha256(str(d["user"]["id"]).encode()).hexdigest())
+        return
+    raise RuntimeError("Troppi rimandi di regione")
+
+
+def _llu_ts(txt):
+    for fmt in ("%m/%d/%Y %I:%M:%S %p", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return int(datetime.strptime(str(txt), fmt).replace(tzinfo=timezone.utc).timestamp())
+        except ValueError:
+            pass
+    return None
+
+
+def llu_sync(force=False):
+    """Scarica le ultime ore da LibreLinkUp e le salva. Ritorna il numero di letture nuove (o None)."""
+    if not (LLU_EMAIL and LLU_PASSWORD):
+        return None
+    if not _llu_lock.acquire(blocking=False):
+        return None
+    try:
+        now = time.time()
+        if not force and now - _llu["last_try"] < 30:
+            return None
+        _llu["last_try"] = now
+        try:
+            for attempt in (1, 2):
+                if not _llu["token"]:
+                    _llu_login()
+                r = requests.get(_llu["base"] + "/llu/connections", headers=_llu_headers(), timeout=20)
+                if r.status_code in (401, 403) and attempt == 1:
+                    _llu["token"] = None
+                    continue
+                r.raise_for_status()
+                break
+            conns = (r.json() or {}).get("data") or []
+            if not conns:
+                raise RuntimeError("Nessun collegamento: invita l'account LibreLinkUp dall'app Libre (App collegate)")
+            pid = LLU_PATIENT or conns[0]["patientId"]
+            g = requests.get(f"{_llu['base']}/llu/connections/{pid}/graph", headers=_llu_headers(), timeout=20)
+            g.raise_for_status()
+            data = (g.json() or {}).get("data") or {}
+            items = list(data.get("graphData") or [])
+            cur = (data.get("connection") or {}).get("glucoseMeasurement")
+            if cur:
+                items.append(cur)
+            rows, bad = [], 0
+            for it in items:
+                ts, v = _llu_ts(it.get("FactoryTimestamp") or it.get("Timestamp")), it.get("ValueInMgPerDl")
+                if ts and v and now - 3 * 86400 < ts < now + 900:
+                    rows.append((ts, float(v)))
+                else:
+                    bad += 1
+            if items and not rows:
+                raise RuntimeError("Letture ricevute ma orari non validi: formato cambiato?")
+            with db() as con:
+                before = con.execute("SELECT COUNT(*) AS n FROM glucose").fetchone()["n"]
+                con.executemany("INSERT OR IGNORE INTO glucose VALUES (?,?)", rows)
+                new = con.execute("SELECT COUNT(*) AS n FROM glucose").fetchone()["n"] - before
+            _llu.update(last_ok=int(time.time()), last_error=None, last_new=new)
+            return new
+        except Exception as ex:  # rete, credenziali, API cambiata
+            _llu["token"] = None
+            msg = str(ex)
+            if isinstance(ex, requests.HTTPError) and ex.response is not None:
+                msg = f"HTTP {ex.response.status_code} da LibreLinkUp"
+                if ex.response.status_code == 429:
+                    msg += " (troppe richieste, riprovo piu' tardi)"
+            _llu["last_error"] = msg[:200]  # mai includere email o password
+            return None
+    finally:
+        _llu_lock.release()
+
+
+def llu_kick():
+    """Avvia una lettura in background se e' passato abbastanza tempo."""
+    if LLU_EMAIL and LLU_PASSWORD and time.time() - _llu["last_try"] > LLU_EVERY / 2:
+        threading.Thread(target=llu_sync, daemon=True).start()
+
+
+def _llu_loop():
+    while True:
+        llu_sync()
+        time.sleep(LLU_EVERY)
+
+
+def llu_status():
+    return {"configured": bool(LLU_EMAIL and LLU_PASSWORD), "last_ok": _llu["last_ok"],
+            "last_error": _llu["last_error"], "last_new": _llu["last_new"]}
+
+
 def resolve_ts(d):
     """Ora dell'evento: 'ts' (epoch), 'minutes_ago', 'at' (HH:MM di oggi/ieri), altrimenti ora."""
     now = int(time.time())
@@ -213,8 +345,16 @@ def nearest(rows, ts, tol):
     return best if best and abs(best["ts"] - ts) <= tol else None
 
 
+@app.get("/healthz")
+def healthz():
+    """Per un servizio di ping: sveglia l'app e aggiorna le letture. Non espone dati."""
+    llu_kick()
+    return "ok"
+
+
 @app.get("/api/glucose")
 def api_glucose():
+    llu_kick()
     hours = int(request.args.get("hours", 24))
     since = int(time.time()) - hours * 3600
     with db() as con:
@@ -241,12 +381,17 @@ def api_glucose():
         s = trend(rows)
         cur = {"ts": rows[-1]["ts"], "mgdl": round(rows[-1]["mgdl"]), "arrow": arrow(s),
                "age_min": round((time.time() - rows[-1]["ts"]) / 60)}
-    return jsonify(glucose=rows, meals=meals, events=events, stats=stats, current=cur, low=LOW, high=HIGH)
+    return jsonify(llu=llu_status(), glucose=rows, meals=meals, events=events, stats=stats, current=cur, low=LOW, high=HIGH)
 
 
 @app.post("/api/sync")
 def api_sync():
     try:
+        if LLU_EMAIL and LLU_PASSWORD:
+            n = llu_sync(force=True)
+            if _llu["last_error"]:
+                return jsonify(error=_llu["last_error"]), 502
+            return jsonify(new=n or 0, source="LibreLinkUp")
         return jsonify(new=sync_sensor(), source=SGV_URL or "nessuna")
     except Exception as ex:  # rete, JSON, ecc.
         return jsonify(error=str(ex)), 502
@@ -458,6 +603,8 @@ def index():
 init_db()
 if DEMO:
     seed_demo()
+if LLU_EMAIL and LLU_PASSWORD:
+    threading.Thread(target=_llu_loop, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5000)))

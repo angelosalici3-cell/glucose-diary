@@ -65,6 +65,7 @@ const hm=ts=>new Date(ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-
 async function load(){
   const r=await (await fetch('/api/glucose?hours='+$('hours').value)).json();
   const c=r.current;
+  if(r.llu&&r.llu.configured){ $('res').textContent=r.llu.last_error?('Sensore (LibreLinkUp): errore - '+r.llu.last_error):''; }
   if(c){ $('now').textContent=c.mgdl; $('arrow').textContent=c.arrow; $('age').textContent=c.age_min+' min fa';
     $('lowwarn').style.display=c.mgdl<r.low?'block':'none'; }
   const s=r.stats;
